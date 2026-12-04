@@ -232,6 +232,7 @@ class TicketReviewBackend:
         # Optimizer databases (joined ONLY by opaque ticket_id; no customer text stored)
         self.store = TraceStore(self.data_dir / "traces.db")
         self.registry = PolicyRegistry(self.data_dir / "registry.db")
+        self.price_book = self._provider_config.build_price_book()
         self.feature_id = "ticket_classifier"
         if self._provider_config.provider == "mock":
             self.default_policy = FeaturePolicy(
@@ -267,6 +268,7 @@ class TicketReviewBackend:
                 inner=build_real_adapter(self._provider_config),
                 record_bill_fn=self._save_pending_bill,
                 spend_tracker=self._spend_tracker,
+                price_book=self.price_book,
             )
             adapters = {prov: self._provider}
 
@@ -282,6 +284,7 @@ class TicketReviewBackend:
             prompt_builder=build_ticket_prompt_builder(),
             adapters=adapters,
             default_policy=self.default_policy,
+            price_book=self.price_book,
         )
         # Deliver any pending review outbox events left behind by an earlier crash
         if os.environ.get("LLM_OPT_SKIP_STARTUP_OUTBOX_DRAIN") != "1":

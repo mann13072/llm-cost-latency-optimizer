@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Mapping
 
-from llm_optimizer.accounting import PriceBook, compute_usage_cost, normalize_provider_usage
+from llm_optimizer.accounting import ModelPricing, PriceBook, compute_usage_cost, normalize_provider_usage
 from llm_optimizer.adapters.anthropic_adapter import AnthropicAdapter
 from llm_optimizer.adapters.base import (
     AdapterRequest,
@@ -30,6 +30,19 @@ def utc_day_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def _parse_positive_price(raw: str | None, env_name: str, model: str) -> float:
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError(f"{env_name} is required for unlisted model '{model}'.")
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} for model '{model}' must be a positive finite number.") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{env_name} for model '{model}' must be a positive finite number.")
+    return val
+
+
 @dataclass(frozen=True)
 class ProviderConfig:
     """Runtime provider selection loaded from environment variables (API key redacted)."""
@@ -39,10 +52,29 @@ class ProviderConfig:
     api_key: str | None = None
     base_url: str | None = None
     daily_spend_cap_usd: float | None = None
+    custom_pricing: ModelPricing | None = None
+
+    def build_price_book(self) -> PriceBook:
+        """Build the shared PriceBook, registering custom_pricing when present."""
+        book = PriceBook.default()
+        if self.custom_pricing is not None:
+            book.register(self.custom_pricing)
+        return book
 
     def __post_init__(self) -> None:
         if self.provider != "mock":
-            if PriceBook.default().get("v1", self.provider, self.model) is None:
+            if self.custom_pricing is not None:
+                for rate_name, rate_val in (
+                    ("input_ordinary_per_1m", self.custom_pricing.input_ordinary_per_1m),
+                    ("input_cached_read_per_1m", self.custom_pricing.input_cached_read_per_1m),
+                    ("input_cache_write_per_1m", self.custom_pricing.input_cache_write_per_1m),
+                    ("output_per_1m", self.custom_pricing.output_per_1m),
+                ):
+                    if not math.isfinite(rate_val) or rate_val <= 0.0:
+                        raise ValueError(
+                            f"Custom pricing {rate_name} for model '{self.model}' must be a positive finite number."
+                        )
+            if self.build_price_book().get("v1", self.provider, self.model) is None:
                 raise ValueError(
                     f"Model '{self.model}' for provider '{self.provider}' has no entry in the default v1 price book; "
                     "refusing to start because the daily spend cap cannot be enforced."
@@ -80,6 +112,33 @@ class ProviderConfig:
         if not api_key:
             raise ValueError(f"{key_env} is required when LLM_OPT_PROVIDER='{provider}'.")
 
+        custom_pricing: ModelPricing | None = None
+        if PriceBook.default().get("v1", provider, model) is None:
+            raw_in = (source.get("LLM_OPT_PRICE_INPUT_PER_1M") or "").strip()
+            raw_out = (source.get("LLM_OPT_PRICE_OUTPUT_PER_1M") or "").strip()
+            if not raw_in or not raw_out:
+                raise ValueError(
+                    f"Model '{model}' for provider '{provider}' has no entry in the default v1 price book; "
+                    "set both LLM_OPT_PRICE_INPUT_PER_1M and LLM_OPT_PRICE_OUTPUT_PER_1M to register custom pricing."
+                )
+            in_rate = _parse_positive_price(raw_in, "LLM_OPT_PRICE_INPUT_PER_1M", model)
+            out_rate = _parse_positive_price(raw_out, "LLM_OPT_PRICE_OUTPUT_PER_1M", model)
+            raw_cached = (source.get("LLM_OPT_PRICE_CACHED_INPUT_PER_1M") or "").strip()
+            cached_rate = (
+                _parse_positive_price(raw_cached, "LLM_OPT_PRICE_CACHED_INPUT_PER_1M", model)
+                if raw_cached
+                else in_rate
+            )
+            custom_pricing = ModelPricing(
+                provider=provider,
+                model=model,
+                price_version="v1",
+                input_ordinary_per_1m=in_rate,
+                input_cached_read_per_1m=cached_rate,
+                input_cache_write_per_1m=in_rate,
+                output_per_1m=out_rate,
+            )
+
         base_url = (source.get("LLM_OPT_PROVIDER_BASE_URL") or "").strip() or None
         return cls(
             provider=provider,
@@ -87,6 +146,7 @@ class ProviderConfig:
             api_key=api_key,
             base_url=base_url,
             daily_spend_cap_usd=cap,
+            custom_pricing=custom_pricing,
         )
 
     def __repr__(self) -> str:

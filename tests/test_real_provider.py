@@ -506,6 +506,104 @@ class RealProviderTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_custom_pricing_unlisted_model_serves_5_tickets_and_reconciles(self) -> None:
+        # 500 prompt tokens @ $4.00/1M = $0.0020; 100 completion tokens @ $12.00/1M = $0.0012 -> $0.0032/call
+        with _FakeOpenAIServer(prompt_tokens=500, completion_tokens=100) as fake, tempfile.TemporaryDirectory() as tmp:
+            cfg = ProviderConfig.from_env(
+                {
+                    "LLM_OPT_PROVIDER": "openai",
+                    "LLM_OPT_MODEL": "custom-model-x",
+                    "LLM_OPT_DAILY_SPEND_CAP_USD": "1.0",
+                    "LLM_OPT_PROVIDER_BASE_URL": fake.base_url,
+                    "OPENAI_API_KEY": self.CANARY_KEY,
+                    "LLM_OPT_PRICE_INPUT_PER_1M": "4.0",
+                    "LLM_OPT_PRICE_OUTPUT_PER_1M": "12.0",
+                }
+            )
+            server, backend = create_review_server(tmp, host="127.0.0.1", port=0, provider_config=cfg)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                expected_per_call = (500 / 1_000_000.0) * 4.0 + (100 / 1_000_000.0) * 12.0
+                for i in range(5):
+                    st, rec, _ = self._post(
+                        f"{base}/api/tickets",
+                        {"text": f"Custom pricing invoice #{i}", "submission_id": f"cust_s_{i}"},
+                    )
+                    self.assertEqual(st, 201)
+                    tid = rec["ticket_id"]
+
+                    st_rec, billed, _ = self._post(f"{base}/api/tickets/{tid}/reconcile", {})
+                    self.assertEqual(st_rec, 200)
+                    self.assertEqual(billed["billing_status"], "reconciled")
+                    self.assertAlmostEqual(billed["simulated_total_cost_usd"], expected_per_call, places=8)
+            finally:
+                server.shutdown()
+                server.server_close()
+                backend.close()
+                t.join(timeout=2.0)
+
+            conn = sqlite3.connect(str(Path(tmp) / "support_app.db"))
+            try:
+                count, total_spend = conn.execute(
+                    "SELECT COUNT(*), SUM(cost_usd) FROM provider_spend"
+                ).fetchone()
+                self.assertEqual(count, 5)
+                self.assertAlmostEqual(float(total_spend), 5 * expected_per_call, places=8)
+            finally:
+                conn.close()
+
+    def test_custom_pricing_refuses_when_only_one_price_var_set(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            ProviderConfig.from_env(
+                {
+                    "LLM_OPT_PROVIDER": "openai",
+                    "LLM_OPT_MODEL": "custom-model-x",
+                    "LLM_OPT_DAILY_SPEND_CAP_USD": "1.0",
+                    "OPENAI_API_KEY": self.CANARY_KEY,
+                    "LLM_OPT_PRICE_INPUT_PER_1M": "4.0",
+                }
+            )
+        msg = str(ctx.exception)
+        self.assertIn("custom-model-x", msg)
+        self.assertNotIn(self.CANARY_KEY, msg)
+
+    def test_custom_pricing_refuses_non_positive_price(self) -> None:
+        for bad_val in ("0", "-2.5", "nan", "inf"):
+            with self.assertRaises(ValueError) as ctx:
+                ProviderConfig.from_env(
+                    {
+                        "LLM_OPT_PROVIDER": "openai",
+                        "LLM_OPT_MODEL": "custom-model-x",
+                        "LLM_OPT_DAILY_SPEND_CAP_USD": "1.0",
+                        "OPENAI_API_KEY": self.CANARY_KEY,
+                        "LLM_OPT_PRICE_INPUT_PER_1M": bad_val,
+                        "LLM_OPT_PRICE_OUTPUT_PER_1M": "12.0",
+                    }
+                )
+            self.assertIn("custom-model-x", str(ctx.exception))
+            self.assertNotIn(self.CANARY_KEY, str(ctx.exception))
+
+    def test_default_book_model_ignores_custom_price_vars(self) -> None:
+        cfg = ProviderConfig.from_env(
+            {
+                "LLM_OPT_PROVIDER": "openai",
+                "LLM_OPT_MODEL": "gpt-4o",
+                "LLM_OPT_DAILY_SPEND_CAP_USD": "1.0",
+                "OPENAI_API_KEY": self.CANARY_KEY,
+                "LLM_OPT_PRICE_INPUT_PER_1M": "999.0",
+                "LLM_OPT_PRICE_OUTPUT_PER_1M": "999.0",
+                "LLM_OPT_PRICE_CACHED_INPUT_PER_1M": "999.0",
+            }
+        )
+        self.assertIsNone(cfg.custom_pricing)
+        pricing = cfg.build_price_book().get("v1", "openai", "gpt-4o")
+        assert pricing is not None
+        self.assertEqual(pricing.input_ordinary_per_1m, 2.50)
+        self.assertEqual(pricing.output_per_1m, 10.00)
+
 
 if __name__ == "__main__":
     unittest.main()
