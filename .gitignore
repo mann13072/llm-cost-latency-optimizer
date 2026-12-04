@@ -8,6 +8,11 @@ build/
 # Local test/acceptance run artifacts and SQLite databases
 sim_acceptance_*/
 sim_opt_*/
+sim_backup_*/
+sim_prov_*/
+sim_auth_*/
+sim_tls_*/
+sim_obs_*/
 lan_acceptance_*/
 manifest_*.json
 client_*.txt

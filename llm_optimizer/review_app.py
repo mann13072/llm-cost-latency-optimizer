@@ -28,12 +28,14 @@ from llm_optimizer.adapters.mock import MockProviderAdapter
 from llm_optimizer.auth import AuthConfig, ROLE_REVIEWER, ROLE_SUBMITTER, is_loopback_host
 from llm_optimizer.backup import create_backup, prune_backups
 from llm_optimizer.models import FeaturePolicy, UsageCompleteness
+from llm_optimizer.observability import MetricsRegistry, emit_request_log
 from llm_optimizer.pilot import _mock_ticket_classifier_response, build_ticket_prompt_builder
 from llm_optimizer.real_provider import (
     DailySpendTracker,
     LedgerRecordingProviderAdapter,
     ProviderConfig,
     build_real_adapter,
+    utc_day_str,
 )
 from llm_optimizer.registry import PolicyRegistry
 from llm_optimizer.store import TraceStore
@@ -563,6 +565,28 @@ class TicketReviewBackend:
         if status == "err":
             raise value
         return value
+
+    def get_spend_summary(self) -> tuple[float | None, float | None]:
+        """Return (spend_today_usd, daily_spend_cap_usd), or (None, None) on mock provider."""
+        if self._provider_config.provider == "mock":
+            return None, None
+        return self._get_spent_today(utc_day_str()), self._provider_config.daily_spend_cap_usd
+
+    def check_health(self) -> tuple[bool, list[str]]:
+        """Run trivial DB reads and verify writer thread is alive; never expose data or error text."""
+        failed: list[str] = []
+        try:
+            with self._timed_lock(self._read_lock):
+                self._app_read_conn.execute("SELECT 1").fetchone()
+        except Exception:
+            failed.append("support_app_db")
+        try:
+            self.store.has_outcome("__healthz__")
+        except Exception:
+            failed.append("traces_db")
+        if not self._write_thread.is_alive():
+            failed.append("writer_thread")
+        return len(failed) == 0, failed
 
     def _get_spent_today(self, day: str) -> float:
         with self._timed_lock(self._read_lock):
@@ -1381,6 +1405,7 @@ def create_review_server(
     backup_dir: str | Path | None = None,
     backup_interval_s: float = 3600.0,
     backup_keep: int = 14,
+    log_stream: Any = None,
 ) -> tuple[ThreadingHTTPServer, TicketReviewBackend]:
     """Create a local HTTP server bound to a persistent TicketReviewBackend."""
     resolved_auth = AuthConfig.from_env() if auth_config is None else auth_config
@@ -1401,10 +1426,28 @@ def create_review_server(
         backup_interval_s=backup_interval_s,
         backup_keep=backup_keep,
     )
+    metrics = MetricsRegistry(max_latency_samples=500)
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return  # keep console quiet unless errors occur
+
+        def _begin_request(self) -> None:
+            self._req_id = f"req_{uuid4().hex[:16]}"
+            self._req_start = time.perf_counter()
+            self._req_path = urllib.parse.urlparse(self.path).path
+
+        def _record_and_log(self, status: int) -> None:
+            dur_ms = (time.perf_counter() - self._req_start) * 1000.0
+            metrics.record(int(status), dur_ms)
+            emit_request_log(
+                request_id=self._req_id,
+                method=self.command,
+                path=self._req_path,
+                status=int(status),
+                duration_ms=dur_ms,
+                stream=log_stream,
+            )
 
         def _send_security_headers(self, *, is_api: bool) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -1428,6 +1471,7 @@ def create_review_server(
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Request-ID", self._req_id)
             self._send_security_headers(is_api=True)
             timing: _RequestTiming | None = getattr(backend._timing_local, "current", None)
             if timing is not None:
@@ -1436,6 +1480,7 @@ def create_review_server(
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
+            self._record_and_log(int(status))
 
         def _drain_request_body(self, max_drain_bytes: int = 131_072) -> None:
             """Drain small unread request bodies so Windows/HTTP clients read 401/403/413/503 instead of TCP RST."""
@@ -1491,8 +1536,28 @@ def create_review_server(
             return backend._capacity_sem.acquire(blocking=False)
 
         def do_GET(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path
+            self._begin_request()
+            path = self._req_path
+            if path == "/healthz":
+                healthy, failed = backend.check_health()
+                if healthy:
+                    self._send_json({"status": "ok"}, HTTPStatus.OK)
+                else:
+                    self._send_json({"status": "unhealthy", "failed": failed}, HTTPStatus.SERVICE_UNAVAILABLE)
+                return
+            if path == "/metrics":
+                if not self._authorize(required_role=ROLE_REVIEWER):
+                    return
+                outbox = backend.outbox_stats()
+                spend_today, spend_cap = backend.get_spend_summary()
+                snap = metrics.snapshot(
+                    outbox_pending=outbox["pending"],
+                    outbox_dead=outbox["dead"],
+                    spend_today_usd=spend_today,
+                    daily_spend_cap_usd=spend_cap,
+                )
+                self._send_json(snap, HTTPStatus.OK)
+                return
             if path == "/" or path == "/index.html":
                 if not self._authorize(required_role=None):
                     return
@@ -1500,9 +1565,11 @@ def create_review_server(
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                self.send_header("X-Request-ID", self._req_id)
                 self._send_security_headers(is_api=False)
                 self.end_headers()
                 self.wfile.write(raw)
+                self._record_and_log(int(HTTPStatus.OK))
                 return
             if not self._authorize(required_role=None):
                 return
@@ -1533,8 +1600,8 @@ def create_review_server(
                 backend._capacity_sem.release()
 
         def do_POST(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path
+            self._begin_request()
+            path = self._req_path
             parts = [p for p in path.split("/") if p]
             required_role: str | None = None
             if path == "/api/tickets":
