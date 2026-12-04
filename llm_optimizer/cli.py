@@ -364,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         actual_host, actual_port = server.server_address
         print(
             f"Ticket Review App listening on http://{actual_host}:{actual_port} "
-            f"(data_dir={args.data_dir.resolve()}, mode=simulated_mock)"
+            f"(data_dir={args.data_dir.resolve()}, provider={backend.provider_name})"
         )
         try:
             server.serve_forever()

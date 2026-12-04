@@ -22,11 +22,17 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-from llm_optimizer.adapters.base import AdapterRequest, AdapterResponse
+from llm_optimizer.adapters.base import AdapterRequest, AdapterResponse, ProviderError
 from llm_optimizer.adapters.mock import MockProviderAdapter
 from llm_optimizer.auth import AuthConfig, ROLE_REVIEWER, ROLE_SUBMITTER, is_loopback_host
 from llm_optimizer.models import FeaturePolicy, UsageCompleteness
 from llm_optimizer.pilot import _mock_ticket_classifier_response, build_ticket_prompt_builder
+from llm_optimizer.real_provider import (
+    DailySpendTracker,
+    LedgerRecordingProviderAdapter,
+    ProviderConfig,
+    build_real_adapter,
+)
 from llm_optimizer.registry import PolicyRegistry
 from llm_optimizer.store import TraceStore
 from llm_optimizer.v1 import TicketClassifierV1Workflow
@@ -120,7 +126,10 @@ class TicketReviewBackend:
         capacity_timeout_s: float = 0.5,
         outbox_retry_interval_s: float = 5.0,
         outbox_retry_min_age_s: float = 5.0,
+        provider_config: ProviderConfig | None = None,
     ) -> None:
+        self._provider_config = ProviderConfig.from_env() if provider_config is None else provider_config
+        self.provider_name = self._provider_config.provider
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -163,27 +172,54 @@ class TicketReviewBackend:
         self.store = TraceStore(self.data_dir / "traces.db")
         self.registry = PolicyRegistry(self.data_dir / "registry.db")
         self.feature_id = "ticket_classifier"
-        self.default_policy = FeaturePolicy(
-            feature_id=self.feature_id,
-            policy_version="v1_baseline_gpt4o",
-            provider="mock",
-            model="gpt-4o",
-            prompt_version="ticket_v1_dynamic_prefix",
-            max_output_tokens=64,
-            description="Initial baseline policy (simulated mock provider).",
-        )
+        if self._provider_config.provider == "mock":
+            self.default_policy = FeaturePolicy(
+                feature_id=self.feature_id,
+                policy_version="v1_baseline_gpt4o",
+                provider="mock",
+                model="gpt-4o",
+                prompt_version="ticket_v1_dynamic_prefix",
+                max_output_tokens=64,
+                description="Initial baseline policy (simulated mock provider).",
+            )
+            self._spend_tracker: DailySpendTracker | None = None
+            self._provider: Any = _PersistentDummyBillingProvider(self._save_pending_bill)
+            adapters: dict[str, Any] = {"mock": self._provider}
+        else:
+            prov = self._provider_config.provider
+            mdl = self._provider_config.model
+            self.default_policy = FeaturePolicy(
+                feature_id=self.feature_id,
+                policy_version=f"v1_{prov}_{mdl}",
+                provider=prov,
+                model=mdl,
+                prompt_version="ticket_v1_dynamic_prefix",
+                max_output_tokens=64,
+                description=f"Configured {prov} policy ({mdl}).",
+            )
+            assert self._provider_config.daily_spend_cap_usd is not None
+            self._spend_tracker = DailySpendTracker(
+                daily_cap_usd=self._provider_config.daily_spend_cap_usd,
+                get_spent_today_fn=self._get_spent_today,
+            )
+            self._provider = LedgerRecordingProviderAdapter(
+                inner=build_real_adapter(self._provider_config),
+                record_bill_fn=self._save_pending_bill,
+                spend_tracker=self._spend_tracker,
+            )
+            adapters = {prov: self._provider}
+
         try:
             self.registry.get_active_policy(self.feature_id)
         except KeyError:
             self.registry.register_policy(self.default_policy, activate=True)
 
-        self._provider = _PersistentDummyBillingProvider(self._save_pending_bill)
         self.workflow = TicketClassifierV1Workflow(
             feature_id=self.feature_id,
             registry=self.registry,
             store=self.store,
             prompt_builder=build_ticket_prompt_builder(),
-            adapters={"mock": self._provider},
+            adapters=adapters,
             default_policy=self.default_policy,
         )
         # Deliver any pending review outbox events left behind by an earlier crash
@@ -258,6 +294,13 @@ class TicketReviewBackend:
                     delivered INTEGER NOT NULL DEFAULT 0,
                     delivered_at REAL
                 );
+
+                CREATE TABLE IF NOT EXISTS provider_spend (
+                    provider_request_id TEXT PRIMARY KEY,
+                    day TEXT NOT NULL,
+                    cost_usd REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_provider_spend_day ON provider_spend(day);
                 """
             )
             cols = {
@@ -404,6 +447,14 @@ class TicketReviewBackend:
             raise value
         return value
 
+    def _get_spent_today(self, day: str) -> float:
+        with self._timed_lock(self._read_lock):
+            row = self._app_read_conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM provider_spend WHERE day = ?",
+                (day,),
+            ).fetchone()
+        return float(row["total"]) if row is not None else 0.0
+
     def _save_pending_bill(
         self,
         *,
@@ -413,6 +464,8 @@ class TicketReviewBackend:
         raw_usage: dict[str, Any],
         predicted_queue: str | None = None,
         simulated_duration_ms: float | None = None,
+        spend_day: str | None = None,
+        spend_cost_usd: float | None = None,
     ) -> None:
         ticket_id = getattr(self._active_dispatch, "ticket_id", None)
         raw_json = json.dumps(raw_usage, sort_keys=True)
@@ -435,6 +488,14 @@ class TicketReviewBackend:
                     raw_json,
                 ),
             )
+            if spend_day is not None and spend_cost_usd is not None:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO provider_spend (provider_request_id, day, cost_usd)
+                    VALUES (?, ?, ?)
+                    """,
+                    (provider_request_id, spend_day, float(spend_cost_usd)),
+                )
 
         self._commit_app_write(_write)
         # Crash Boundary 1: provider durably recorded its bill, but support_tickets is NOT saved yet
@@ -565,12 +626,42 @@ class TicketReviewBackend:
                 self._commit_app_write(_write_journal)
 
             self._active_dispatch.ticket_id = ticket_id
+            if hasattr(self._provider, "clear_last_error_type"):
+                self._provider.clear_last_error_type()
             try:
                 result = self.workflow.classify_ticket(
                     ticket_id=ticket_id,
                     tenant_scope=tenant_scope,
                     ticket_input={"ticket_id": ticket_id, "tenant_scope": tenant_scope, "text": cleaned},
                 )
+            except ProviderError as exc:
+                last_err = (
+                    self._provider.get_last_error_type()
+                    if hasattr(self._provider, "get_last_error_type")
+                    else None
+                )
+                out_exc = (
+                    ProviderError("daily spend cap reached", error_type="budget_exceeded", retryable=False)
+                    if last_err == "budget_exceeded"
+                    else exc
+                )
+                # Failure safety: if the provider failed without recording a bill, clear the
+                # dispatched journal row so a resubmission with the same submission_id succeeds.
+                if sub_id is not None:
+                    with self._timed_lock(self._read_lock):
+                        billed = self._app_read_conn.execute(
+                            "SELECT 1 FROM simulated_billing_ledger WHERE ticket_id = ? LIMIT 1",
+                            (ticket_id,),
+                        ).fetchone()
+                    if billed is None:
+                        def _clear_journal(conn: sqlite3.Connection) -> None:
+                            conn.execute(
+                                "DELETE FROM submission_journal WHERE submission_id = ? AND status = 'dispatched'",
+                                (sub_id,),
+                            )
+
+                        self._commit_app_write(_clear_journal)
+                raise out_exc from exc
             finally:
                 self._active_dispatch.ticket_id = None
 
@@ -1116,6 +1207,7 @@ def create_review_server(
     capacity_timeout_s: float = 0.5,
     auth_config: AuthConfig | None = None,
     max_body_bytes: int = 65_536,
+    provider_config: ProviderConfig | None = None,
 ) -> tuple[ThreadingHTTPServer, TicketReviewBackend]:
     """Create a local HTTP server bound to a persistent TicketReviewBackend."""
     resolved_auth = AuthConfig.from_env() if auth_config is None else auth_config
@@ -1125,11 +1217,13 @@ def create_review_server(
             "Set LLM_OPT_SUBMITTER_TOKENS / LLM_OPT_REVIEWER_TOKENS (or *_TOKEN_HASHES), "
             "or bind to 127.0.0.1 behind a TLS reverse proxy."
         )
+    resolved_provider = ProviderConfig.from_env() if provider_config is None else provider_config
 
     backend = TicketReviewBackend(
         data_dir,
         max_in_flight=max_in_flight,
         capacity_timeout_s=capacity_timeout_s,
+        provider_config=resolved_provider,
     )
 
     class _Handler(BaseHTTPRequestHandler):
@@ -1313,6 +1407,17 @@ def create_review_server(
             except PayloadTooLargeError as exc:
                 self._drain_request_body()
                 self._send_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            except ProviderError as exc:
+                if exc.error_type == "budget_exceeded":
+                    self._send_json(
+                        {"error": "daily spend cap reached", "retryable": False},
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                else:
+                    self._send_json(
+                        {"error": "Upstream provider request failed."},
+                        HTTPStatus.BAD_GATEWAY,
+                    )
             except ReviewConflictError as exc:
                 self._send_json(
                     {"error": str(exc), "saved_receipt": exc.saved_receipt},
