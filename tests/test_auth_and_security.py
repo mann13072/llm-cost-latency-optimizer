@@ -11,6 +11,7 @@ import urllib.request
 
 from llm_optimizer.auth import AuthConfig, hash_token, is_loopback_host
 from llm_optimizer.review_app import create_review_server
+from llm_optimizer.stress import format_stress_report, run_stress_suite
 
 
 class AuthAndSecurityTests(unittest.TestCase):
@@ -171,6 +172,58 @@ class AuthAndSecurityTests(unittest.TestCase):
                     headers={"Authorization": f"Bearer {sub_tok}"},
                 )
                 self.assertEqual(st, 413)
+            finally:
+                server.shutdown()
+                server.server_close()
+                backend.close()
+                thread.join(timeout=2.0)
+
+    def test_stress_client_wrong_tokens_counted_as_401_403_not_network_errors(self) -> None:
+        good_sub = "stress_good_submitter_tok"
+        good_rev = "stress_good_reviewer_tok"
+        bad_sub = "stress_bad_submitter_tok"
+        bad_rev = "stress_bad_reviewer_tok"
+        auth = AuthConfig.from_tokens(submitter_tokens=[good_sub], reviewer_tokens=[good_rev])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server, backend = create_review_server(tmp, host="127.0.0.1", port=0, auth_config=auth)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Wrong tokens -> 401 counted, 0 network errors
+                rep_401 = run_stress_suite(
+                    levels=(1,),
+                    tickets_per_client=2,
+                    seed=7,
+                    remote_base_url=base,
+                    submitter_token=bad_sub,
+                    reviewer_token=bad_rev,
+                )
+                lv_401 = rep_401.levels[0]
+                self.assertEqual(lv_401.network_errors, 0)
+                self.assertEqual(lv_401.status_counts.get("401", 0), 2)
+
+                # Submitter token used for reviewer actions -> 403 counted, 0 network errors
+                rep_403 = run_stress_suite(
+                    levels=(1,),
+                    tickets_per_client=2,
+                    seed=8,
+                    remote_base_url=base,
+                    submitter_token=good_sub,
+                    reviewer_token=good_sub,
+                )
+                lv_403 = rep_403.levels[0]
+                self.assertEqual(lv_403.network_errors, 0)
+                self.assertEqual(lv_403.status_counts.get("201", 0), 2)
+                self.assertEqual(lv_403.status_counts.get("403", 0), 4)
+
+                # Tokens must never appear in report output or JSON
+                rendered = format_stress_report(rep_401) + json.dumps(rep_401.to_dict())
+                rendered += format_stress_report(rep_403) + json.dumps(rep_403.to_dict())
+                for secret in (good_sub, good_rev, bad_sub, bad_rev):
+                    self.assertNotIn(secret, rendered)
             finally:
                 server.shutdown()
                 server.server_close()

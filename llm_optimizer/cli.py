@@ -287,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
     p_stress.add_argument("--http-p95-target-ms", type=float, default=250.0, help="Predeclared HTTP p95 latency target in ms.")
     p_stress.add_argument("--base-url", default=None, help="Optional remote server base URL (e.g. http://192.168.1.10:8765).")
     p_stress.add_argument("--manifest-out", type=Path, default=None, help="Optional path to export Host B acknowledged manifest JSON.")
+    p_stress.add_argument("--submitter-token", default=None, help="Optional submitter bearer token (falls back to LLM_OPT_SUBMITTER_TOKEN).")
+    p_stress.add_argument("--reviewer-token", default=None, help="Optional reviewer bearer token (falls back to LLM_OPT_REVIEWER_TOKEN).")
+    p_stress.add_argument("--ca-file", type=Path, default=None, help="Optional CA certificate file for HTTPS verification.")
     p_stress.add_argument("--json", action="store_true", help="Output structured JSON report.")
 
     p_audit = sub.add_parser("audit-manifest", help="Verify a Host B stress-test manifest against Host A SQLite databases.")
@@ -324,6 +327,9 @@ def main(argv: list[str] | None = None) -> int:
             http_p95_target_ms=args.http_p95_target_ms,
             remote_base_url=args.base_url,
             manifest_out=args.manifest_out,
+            submitter_token=args.submitter_token,
+            reviewer_token=args.reviewer_token,
+            ca_file=args.ca_file,
         )
         if args.json:
             print(json.dumps(rep.to_dict(), indent=2))

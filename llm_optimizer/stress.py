@@ -12,9 +12,11 @@ Exercises normal HTTP endpoints across:
 from __future__ import annotations
 
 import json
+import os
 import random
 import socket
 import sqlite3
+import ssl
 import tempfile
 import threading
 import time
@@ -36,6 +38,14 @@ _MESSAGES = (
 )
 
 
+def _build_opener(ca_file: str | Path | None = None) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+    if ca_file is not None:
+        ctx = ssl.create_default_context(cafile=str(ca_file))
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
+
+
 def _http_json(
     opener: urllib.request.OpenerDirector,
     method: str,
@@ -43,10 +53,13 @@ def _http_json(
     payload: dict[str, Any] | None = None,
     *,
     timeout_s: float = 10.0,
+    bearer_token: str | None = None,
 ) -> tuple[int, dict[str, Any], float, str | None]:
     """Execute one HTTP JSON request and return (status, body_dict, elapsed_ms, error_str)."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     t0 = time.perf_counter()
     try:
@@ -64,7 +77,10 @@ def _http_json(
         return exc.code, body, elapsed_ms, None
     except Exception as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return 0, {}, elapsed_ms, str(exc)
+        err_msg = str(exc)
+        if bearer_token and bearer_token in err_msg:
+            err_msg = err_msg.replace(bearer_token, "[REDACTED]")
+        return 0, {}, elapsed_ms, err_msg
 
 
 @dataclass(frozen=True)
@@ -284,6 +300,9 @@ def _run_independent_level(
     max_runtime_s: float,
     http_p95_target_ms: float,
     remote_base_url: str | None = None,
+    submitter_token: str | None = None,
+    reviewer_token: str | None = None,
+    ca_file: str | Path | None = None,
 ) -> LevelResult:
     level_dir = root_dir / f"level_c{concurrency}"
     srv = None
@@ -312,7 +331,7 @@ def _run_independent_level(
 
     def _client_worker(worker_id: int) -> None:
         nonlocal db_lock_errors, network_errors
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = _build_opener(ca_file)
         rng = random.Random(seed * 1000 + concurrency * 100 + worker_id)
         for i in range(tickets_per_client):
             if time.perf_counter() >= deadline:
@@ -326,6 +345,7 @@ def _run_independent_level(
                 "POST",
                 f"{base_url}/api/tickets",
                 {"text": msg, "submission_id": sub_id},
+                bearer_token=submitter_token,
             )
             with stats_lock:
                 latencies_ms.append(ms)
@@ -361,6 +381,7 @@ def _run_independent_level(
                         "POST",
                         f"{base_url}/api/tickets/{tid}/review",
                         {"confirmed_queue": queue},
+                        bearer_token=reviewer_token,
                     )
                     if not e2:
                         rec_entry["review_status"] = st2
@@ -370,6 +391,7 @@ def _run_independent_level(
                         "POST",
                         f"{base_url}/api/tickets/{tid}/reconcile",
                         {},
+                        bearer_token=reviewer_token,
                     )
                     if not e2:
                         rec_entry["reconcile_status"] = st2
@@ -663,8 +685,13 @@ def run_stress_suite(
     http_p95_target_ms: float = 250.0,
     remote_base_url: str | None = None,
     manifest_out: str | Path | None = None,
+    submitter_token: str | None = None,
+    reviewer_token: str | None = None,
+    ca_file: str | Path | None = None,
 ) -> StressReport:
     """Execute smoke test, independent concurrency levels, barrier races, and SQLite audit."""
+    resolved_sub = submitter_token if submitter_token is not None else (os.environ.get("LLM_OPT_SUBMITTER_TOKEN") or None)
+    resolved_rev = reviewer_token if reviewer_token is not None else (os.environ.get("LLM_OPT_REVIEWER_TOKEN") or None)
     with tempfile.TemporaryDirectory(prefix="llm_opt_stress_") as tmp:
         root = Path(tmp)
         smoke_ok, smoke_detail = (
@@ -684,6 +711,9 @@ def run_stress_suite(
                 max_runtime_s=max_runtime_s,
                 http_p95_target_ms=http_p95_target_ms,
                 remote_base_url=remote_base_url,
+                submitter_token=resolved_sub,
+                reviewer_token=resolved_rev,
+                ca_file=ca_file,
             )
             level_results.append(lv)
             all_manifest_records.extend(lv.manifest_records)
