@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-optimizer"
+version = "0.1.0"
+description = "Server-side LLM cost and latency optimizer with trace accounting, diagnostics, offline replay, and live canary evaluation."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+llm-optimizer = "llm_optimizer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["llm_optimizer*"]
