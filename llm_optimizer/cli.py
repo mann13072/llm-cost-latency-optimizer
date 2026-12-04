@@ -266,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--data-dir", type=Path, default=Path("review_app_data"), help="Directory for persistent SQLite DBs.")
     p_app.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_app.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    p_app.add_argument("--backup-dir", type=Path, default=None, help="Optional directory for scheduled online SQLite backups.")
+    p_app.add_argument("--backup-interval-s", type=float, default=3600.0, help="Seconds between scheduled backups (default: 3600).")
 
     p_sim = sub.add_parser("simulate-release", help="Run a deterministic simulated release experiment across a fictional support shift.")
     p_sim.add_argument(
@@ -298,6 +300,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p_crash = sub.add_parser("crash-test", help="Run child-process crash-recovery tests across all 3 split-write boundaries.")
     p_crash.add_argument("--json", action="store_true", help="Output structured JSON report.")
+
+    p_backup = sub.add_parser("backup", help="Create a verified online SQLite backup and prune old backups.")
+    p_backup.add_argument("--data-dir", type=Path, required=True, help="Source review-app data directory.")
+    p_backup.add_argument("--out-dir", type=Path, required=True, help="Destination backup directory.")
+    p_backup.add_argument("--keep", type=int, default=14, help="Number of newest backups to keep (default: 14).")
+
+    p_restore = sub.add_parser("restore", help="Verify and restore a backup into an empty data directory.")
+    p_restore.add_argument("--backup-dir", type=Path, required=True, help="Backup folder containing backup_manifest.json.")
+    p_restore.add_argument("--data-dir", type=Path, required=True, help="Destination empty data directory.")
+
+    p_outbox_status = sub.add_parser("outbox-status", help="Print review outbox pending and dead-letter counts.")
+    p_outbox_status.add_argument("--data-dir", type=Path, required=True, help="Review-app data directory.")
+
+    p_outbox_requeue = sub.add_parser("outbox-requeue", help="Reset dead=0 and attempts=0 for one exact outbox event_id.")
+    p_outbox_requeue.add_argument("--data-dir", type=Path, required=True, help="Review-app data directory.")
+    p_outbox_requeue.add_argument("--event-id", required=True, help="Exact review_outbox event_id to requeue.")
 
     args = parser.parse_args(argv)
     if args.command == "crash-test":
@@ -357,20 +375,70 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(format_simulation_report(sim_result))
         return 0
+    if args.command == "backup":
+        from llm_optimizer.backup import create_backup, prune_backups
+
+        new_dir = create_backup(args.data_dir, args.out_dir)
+        prune_backups(args.out_dir, keep=args.keep)
+        print(str(new_dir))
+        return 0
+    if args.command == "restore":
+        from llm_optimizer.backup import restore_backup
+
+        restore_backup(args.backup_dir, args.data_dir)
+        print(str(args.data_dir))
+        return 0
+    if args.command == "outbox-status":
+        from llm_optimizer.review_app import read_outbox_stats
+
+        print(json.dumps(read_outbox_stats(args.data_dir), indent=2))
+        return 0
+    if args.command == "outbox-requeue":
+        from llm_optimizer.review_app import requeue_outbox_event_db
+
+        updated = requeue_outbox_event_db(args.data_dir, args.event_id)
+        if not updated:
+            print(f"Outbox event not found: '{args.event_id}'", file=sys.stderr)
+            return 1
+        print(json.dumps({"event_id": args.event_id, "requeued": True}))
+        return 0
     if args.command == "review-app":
+        import signal
+        import threading
         from llm_optimizer.review_app import create_review_server
 
-        server, backend = create_review_server(args.data_dir, host=args.host, port=args.port)
+        server, backend = create_review_server(
+            args.data_dir,
+            host=args.host,
+            port=args.port,
+            backup_dir=args.backup_dir,
+            backup_interval_s=args.backup_interval_s,
+        )
         actual_host, actual_port = server.server_address
         print(
             f"Ticket Review App listening on http://{actual_host}:{actual_port} "
             f"(data_dir={args.data_dir.resolve()}, provider={backend.provider_name})"
         )
+        stop_event = threading.Event()
+
+        def _handle_signal(_signum: int, _frame: object) -> None:
+            stop_event.set()
+
+        signal.signal(signal.SIGINT, _handle_signal)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _handle_signal)
+
+        serve_thread = threading.Thread(target=server.serve_forever, name="review-http-serve", daemon=False)
+        serve_thread.start()
         try:
-            server.serve_forever()
+            while not stop_event.is_set() and serve_thread.is_alive():
+                stop_event.wait(timeout=0.25)
         except KeyboardInterrupt:
-            pass
+            stop_event.set()
         finally:
+            server.shutdown()
+            serve_thread.join(timeout=10.0)
+            backend.wait_for_in_flight(timeout_s=10.0)
             server.server_close()
             backend.close()
         return 0

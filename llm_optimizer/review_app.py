@@ -8,6 +8,7 @@ joining records solely by opaque ticket_id.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import sqlite3
@@ -25,6 +26,7 @@ from uuid import uuid4
 from llm_optimizer.adapters.base import AdapterRequest, AdapterResponse, ProviderError
 from llm_optimizer.adapters.mock import MockProviderAdapter
 from llm_optimizer.auth import AuthConfig, ROLE_REVIEWER, ROLE_SUBMITTER, is_loopback_host
+from llm_optimizer.backup import create_backup, prune_backups
 from llm_optimizer.models import FeaturePolicy, UsageCompleteness
 from llm_optimizer.pilot import _mock_ticket_classifier_response, build_ticket_prompt_builder
 from llm_optimizer.real_provider import (
@@ -38,6 +40,56 @@ from llm_optimizer.store import TraceStore
 from llm_optimizer.v1 import TicketClassifierV1Workflow
 
 VALID_QUEUES = ("billing", "technical", "account", "shipping")
+_LOGGER = logging.getLogger(__name__)
+
+
+def _parse_outbox_max_attempts(override: int | None = None) -> int:
+    if override is not None:
+        return max(1, int(override))
+    raw = (os.environ.get("LLM_OPT_OUTBOX_MAX_ATTEMPTS") or "10").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 10
+
+
+def read_outbox_stats(data_dir: str | Path) -> dict[str, int]:
+    """Return {'pending': n, 'dead': n} from support_app.db in data_dir."""
+    db_path = Path(data_dir) / "support_app.db"
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(review_outbox)").fetchall()}
+        if "dead" in cols:
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM review_outbox WHERE delivered = 0 AND dead = 0"
+            ).fetchone()[0]
+            dead = conn.execute(
+                "SELECT COUNT(*) FROM review_outbox WHERE delivered = 0 AND dead = 1"
+            ).fetchone()[0]
+        else:
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM review_outbox WHERE delivered = 0"
+            ).fetchone()[0]
+            dead = 0
+        return {"pending": int(pending), "dead": int(dead)}
+    finally:
+        conn.close()
+
+
+def requeue_outbox_event_db(data_dir: str | Path, event_id: str) -> bool:
+    """Reset dead=0, attempts=0 for one exact event_id in support_app.db."""
+    db_path = Path(data_dir) / "support_app.db"
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=10000;")
+        cur = conn.execute(
+            "UPDATE review_outbox SET dead = 0, attempts = 0 WHERE event_id = ?",
+            (event_id,),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
 
 
 class ReviewConflictError(Exception):
@@ -126,10 +178,15 @@ class TicketReviewBackend:
         capacity_timeout_s: float = 0.5,
         outbox_retry_interval_s: float = 5.0,
         outbox_retry_min_age_s: float = 5.0,
+        outbox_max_attempts: int | None = None,
         provider_config: ProviderConfig | None = None,
+        backup_dir: str | Path | None = None,
+        backup_interval_s: float = 3600.0,
+        backup_keep: int = 14,
     ) -> None:
         self._provider_config = ProviderConfig.from_env() if provider_config is None else provider_config
         self.provider_name = self._provider_config.provider
+        self._outbox_max_attempts = _parse_outbox_max_attempts(outbox_max_attempts)
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -139,6 +196,8 @@ class TicketReviewBackend:
         self._ticket_locks_guard = threading.Lock()
         self._capacity_sem = threading.BoundedSemaphore(max(1, max_in_flight))
         self._capacity_timeout_s = max(0.0, capacity_timeout_s)
+        self._in_flight_cond = threading.Condition()
+        self._in_flight_count = 0
         self._active_dispatch = threading.local()
         self._timing_local = threading.local()
 
@@ -235,6 +294,47 @@ class TicketReviewBackend:
         )
         self._outbox_thread.start()
 
+        # Optional scheduled online backup thread (off when backup_dir is None).
+        self._backup_dir = Path(backup_dir) if backup_dir is not None else None
+        self._backup_interval_s = max(0.05, float(backup_interval_s))
+        self._backup_keep = max(1, int(backup_keep))
+        self._backup_stop = threading.Event()
+        self._backup_thread: threading.Thread | None = None
+        if self._backup_dir is not None:
+            self._backup_thread = threading.Thread(
+                target=self._scheduled_backup_loop, name="review-scheduled-backup", daemon=True
+            )
+            self._backup_thread.start()
+
+    def _scheduled_backup_loop(self) -> None:
+        assert self._backup_dir is not None
+        while not self._backup_stop.wait(self._backup_interval_s):
+            try:
+                create_backup(self.data_dir, self._backup_dir)
+                prune_backups(self._backup_dir, keep=self._backup_keep)
+            except Exception as exc:
+                _LOGGER.error("Scheduled backup failed: %s", type(exc).__name__)
+
+    def enter_in_flight(self) -> None:
+        with self._in_flight_cond:
+            self._in_flight_count += 1
+
+    def exit_in_flight(self) -> None:
+        with self._in_flight_cond:
+            self._in_flight_count = max(0, self._in_flight_count - 1)
+            if self._in_flight_count == 0:
+                self._in_flight_cond.notify_all()
+
+    def wait_for_in_flight(self, timeout_s: float = 10.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        with self._in_flight_cond:
+            while self._in_flight_count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._in_flight_cond.wait(timeout=remaining)
+            return True
+
     def _outbox_retry_loop(self) -> None:
         while not self._outbox_stop.wait(self._outbox_retry_interval_s):
             try:
@@ -292,7 +392,10 @@ class TicketReviewBackend:
                     confirmed_at REAL NOT NULL,
                     review_version INTEGER NOT NULL,
                     delivered INTEGER NOT NULL DEFAULT 0,
-                    delivered_at REAL
+                    delivered_at REAL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    dead INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS provider_spend (
@@ -323,6 +426,20 @@ class TicketReviewBackend:
                 self._app_conn.execute("ALTER TABLE simulated_billing_ledger ADD COLUMN predicted_queue TEXT")
             if "simulated_duration_ms" not in bill_cols:
                 self._app_conn.execute("ALTER TABLE simulated_billing_ledger ADD COLUMN simulated_duration_ms REAL")
+            outbox_cols = {
+                row["name"]
+                for row in self._app_conn.execute("PRAGMA table_info(review_outbox)").fetchall()
+            }
+            if "attempts" not in outbox_cols:
+                self._app_conn.execute(
+                    "ALTER TABLE review_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            if "last_error" not in outbox_cols:
+                self._app_conn.execute("ALTER TABLE review_outbox ADD COLUMN last_error TEXT")
+            if "dead" not in outbox_cols:
+                self._app_conn.execute(
+                    "ALTER TABLE review_outbox ADD COLUMN dead INTEGER NOT NULL DEFAULT 0"
+                )
             self._app_conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_submission_id "
                 "ON support_tickets(submission_id) WHERE submission_id IS NOT NULL"
@@ -512,34 +629,61 @@ class TicketReviewBackend:
         with self._timed_lock(self._read_lock):
             if event_id is not None:
                 pending = self._app_read_conn.execute(
-                    "SELECT * FROM review_outbox WHERE event_id = ? AND delivered = 0",
+                    "SELECT * FROM review_outbox WHERE event_id = ? AND delivered = 0 AND dead = 0",
                     (event_id,),
                 ).fetchall()
             else:
                 pending = self._app_read_conn.execute(
-                    "SELECT * FROM review_outbox WHERE delivered = 0 AND confirmed_at <= ? ORDER BY confirmed_at ASC",
+                    "SELECT * FROM review_outbox WHERE delivered = 0 AND dead = 0 AND confirmed_at <= ? ORDER BY confirmed_at ASC",
                     (time.time() - min_age_s,),
                 ).fetchall()
         delivered_count = 0
         for row in pending:
-            self.workflow.ingest_reviewer_label(
-                ticket_id=row["ticket_id"],
-                is_correct=bool(row["is_correct"]),
-                outcome_definition="reviewer_confirmed_queue",
-                outcome_version="v1",
-                label_source="support_reviewer_ui",
-                metadata={
-                    "confirmed_queue": row["confirmed_queue"],
-                    "predicted_queue": row["predicted_queue"],
-                    "review_version": int(row["review_version"]),
-                },
-                event_id=row["event_id"],
-                observed_at=float(row["confirmed_at"]),
-            )
-            self._timed_flush(row["ticket_id"])
-            if not self.store.has_outcome(row["event_id"]):
-                continue
             ev_id = row["event_id"]
+
+            def _record_failure(
+                conn: sqlite3.Connection,
+                _eid: str = ev_id,
+                _err_cls: str = "UnknownError",
+                _max_att: int = self._outbox_max_attempts,
+            ) -> None:
+                conn.execute(
+                    """
+                    UPDATE review_outbox
+                    SET attempts = attempts + 1,
+                        last_error = ?,
+                        dead = CASE WHEN attempts + 1 >= ? THEN 1 ELSE dead END
+                    WHERE event_id = ? AND delivered = 0 AND dead = 0
+                    """,
+                    (_err_cls, _max_att, _eid),
+                )
+
+            try:
+                self.workflow.ingest_reviewer_label(
+                    ticket_id=row["ticket_id"],
+                    is_correct=bool(row["is_correct"]),
+                    outcome_definition="reviewer_confirmed_queue",
+                    outcome_version="v1",
+                    label_source="support_reviewer_ui",
+                    metadata={
+                        "confirmed_queue": row["confirmed_queue"],
+                        "predicted_queue": row["predicted_queue"],
+                        "review_version": int(row["review_version"]),
+                    },
+                    event_id=ev_id,
+                    observed_at=float(row["confirmed_at"]),
+                )
+                self._timed_flush(row["ticket_id"])
+            except Exception as exc:
+                err_name = type(exc).__name__
+                self._commit_app_write(lambda conn, _e=err_name: _record_failure(conn, _err_cls=_e))
+                if event_id is not None:
+                    raise
+                continue
+
+            if not self.store.has_outcome(ev_id):
+                self._commit_app_write(lambda conn: _record_failure(conn, _err_cls="OutcomeNotPersisted"))
+                continue
 
             def _mark_delivered(conn: sqlite3.Connection, _eid: str = ev_id) -> None:
                 conn.execute(
@@ -551,7 +695,33 @@ class TicketReviewBackend:
             delivered_count += 1
         return delivered_count
 
+    def outbox_stats(self) -> dict[str, int]:
+        """Return {'pending': n, 'dead': n} counts for the review outbox."""
+        with self._timed_lock(self._read_lock):
+            pending = self._app_read_conn.execute(
+                "SELECT COUNT(*) FROM review_outbox WHERE delivered = 0 AND dead = 0"
+            ).fetchone()[0]
+            dead = self._app_read_conn.execute(
+                "SELECT COUNT(*) FROM review_outbox WHERE delivered = 0 AND dead = 1"
+            ).fetchone()[0]
+        return {"pending": int(pending), "dead": int(dead)}
+
+    def requeue_outbox_event(self, event_id: str) -> bool:
+        """Reset dead=0, attempts=0 for one exact event_id so the retry loop delivers it."""
+
+        def _requeue(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "UPDATE review_outbox SET dead = 0, attempts = 0 WHERE event_id = ?",
+                (event_id,),
+            )
+            return cur.rowcount > 0
+
+        return bool(self._commit_app_write(_requeue))
+
     def close(self) -> None:
+        if self._backup_thread is not None:
+            self._backup_stop.set()
+            self._backup_thread.join(timeout=10.0)
         self._outbox_stop.set()
         self._outbox_thread.join(timeout=5.0)
         self.workflow.close()
@@ -1208,6 +1378,9 @@ def create_review_server(
     auth_config: AuthConfig | None = None,
     max_body_bytes: int = 65_536,
     provider_config: ProviderConfig | None = None,
+    backup_dir: str | Path | None = None,
+    backup_interval_s: float = 3600.0,
+    backup_keep: int = 14,
 ) -> tuple[ThreadingHTTPServer, TicketReviewBackend]:
     """Create a local HTTP server bound to a persistent TicketReviewBackend."""
     resolved_auth = AuthConfig.from_env() if auth_config is None else auth_config
@@ -1224,6 +1397,9 @@ def create_review_server(
         max_in_flight=max_in_flight,
         capacity_timeout_s=capacity_timeout_s,
         provider_config=resolved_provider,
+        backup_dir=backup_dir,
+        backup_interval_s=backup_interval_s,
+        backup_keep=backup_keep,
     )
 
     class _Handler(BaseHTTPRequestHandler):
@@ -1337,6 +1513,7 @@ def create_review_server(
                     extra_headers={"Retry-After": "1"},
                 )
                 return
+            backend.enter_in_flight()
             backend._timing_local.current = _RequestTiming()
             try:
                 if path == "/api/tickets":
@@ -1352,6 +1529,7 @@ def create_review_server(
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             finally:
                 backend._timing_local.current = None
+                backend.exit_in_flight()
                 backend._capacity_sem.release()
 
         def do_POST(self) -> None:
@@ -1378,6 +1556,7 @@ def create_review_server(
                     extra_headers={"Retry-After": "1"},
                 )
                 return
+            backend.enter_in_flight()
             backend._timing_local.current = _RequestTiming()
             try:
                 body = self._read_json()
@@ -1429,6 +1608,7 @@ def create_review_server(
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             finally:
                 backend._timing_local.current = None
+                backend.exit_in_flight()
                 backend._capacity_sem.release()
 
     class _ReviewHTTPServer(ThreadingHTTPServer):
