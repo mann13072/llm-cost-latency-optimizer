@@ -1,0 +1,31 @@
+# Caddy TLS reverse proxy for LLM Cost & Latency Optimizer review-app.
+#
+# Run the Python app bound ONLY to loopback so plain HTTP is unreachable from outside:
+#   $env:LLM_OPT_SUBMITTER_TOKENS = "<strong-submitter-secret>"
+#   $env:LLM_OPT_REVIEWER_TOKENS  = "<strong-reviewer-secret>"
+#   python -m llm_optimizer review-app --host 127.0.0.1 --port 8765 --data-dir .\prod_data
+#
+# Then run Caddy to expose HTTPS only (replace the site address with your LAN IP or hostname):
+#   caddy run --config .\deploy\Caddyfile
+#
+# For an internal LAN IP with a local CA certificate:
+{
+    auto_https disable_redirects
+}
+
+https://192.168.0.102:8443 {
+    tls internal
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+    }
+
+    request_body {
+        max_size 64KB
+    }
+
+    reverse_proxy 127.0.0.1:8765
+}

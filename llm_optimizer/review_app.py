@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from llm_optimizer.adapters.base import AdapterRequest, AdapterResponse
 from llm_optimizer.adapters.mock import MockProviderAdapter
+from llm_optimizer.auth import AuthConfig, ROLE_REVIEWER, ROLE_SUBMITTER, is_loopback_host
 from llm_optimizer.models import FeaturePolicy, UsageCompleteness
 from llm_optimizer.pilot import _mock_ticket_classifier_response, build_ticket_prompt_builder
 from llm_optimizer.registry import PolicyRegistry
@@ -43,6 +44,10 @@ class ReviewConflictError(Exception):
 
 class CapacityExceededError(Exception):
     """Raised when the server reaches its configured in-flight concurrency limit."""
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds the configured size limit."""
 
 
 class _RequestTiming:
@@ -1109,8 +1114,18 @@ def create_review_server(
     port: int = 8765,
     max_in_flight: int = 32,
     capacity_timeout_s: float = 0.5,
+    auth_config: AuthConfig | None = None,
+    max_body_bytes: int = 65_536,
 ) -> tuple[ThreadingHTTPServer, TicketReviewBackend]:
     """Create a local HTTP server bound to a persistent TicketReviewBackend."""
+    resolved_auth = AuthConfig.from_env() if auth_config is None else auth_config
+    if not is_loopback_host(host) and not resolved_auth.enabled:
+        raise ValueError(
+            f"Refusing to bind to non-loopback host '{host}' without authentication configured. "
+            "Set LLM_OPT_SUBMITTER_TOKENS / LLM_OPT_REVIEWER_TOKENS (or *_TOKEN_HASHES), "
+            "or bind to 127.0.0.1 behind a TLS reverse proxy."
+        )
+
     backend = TicketReviewBackend(
         data_dir,
         max_in_flight=max_in_flight,
@@ -1120,6 +1135,17 @@ def create_review_server(
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return  # keep console quiet unless errors occur
+
+        def _send_security_headers(self, *, is_api: bool) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
+            )
+            if is_api:
+                self.send_header("Cache-Control", "no-store")
 
         def _send_json(
             self,
@@ -1132,6 +1158,7 @@ def create_review_server(
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self._send_security_headers(is_api=True)
             timing: _RequestTiming | None = getattr(backend._timing_local, "current", None)
             if timing is not None:
                 self.send_header("Server-Timing", timing.header_value())
@@ -1140,9 +1167,51 @@ def create_review_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _drain_request_body(self, max_drain_bytes: int = 131_072) -> None:
+            """Drain small unread request bodies so Windows/HTTP clients read 401/403/413/503 instead of TCP RST."""
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return
+            if 0 < length <= max_drain_bytes:
+                try:
+                    self.rfile.read(length)
+                except Exception:
+                    pass
+
+        def _authorize(self, required_role: str | None = None) -> bool:
+            if not resolved_auth.enabled:
+                return True
+            token = AuthConfig.extract_token(self.headers)
+            roles = resolved_auth.authenticate(token)
+            if roles is None:
+                self._drain_request_body()
+                self._send_json(
+                    {"error": "Unauthorized"},
+                    HTTPStatus.UNAUTHORIZED,
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+            if required_role is not None and required_role not in roles:
+                self._drain_request_body()
+                self._send_json(
+                    {"error": f"Forbidden: '{required_role}' role required."},
+                    HTTPStatus.FORBIDDEN,
+                )
+                return False
+            return True
+
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0:
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header.") from exc
+            if length < 0:
+                raise ValueError("Invalid Content-Length header.")
+            if length > max_body_bytes:
+                raise PayloadTooLargeError(f"Request body exceeds limit of {max_body_bytes} bytes.")
+            if length == 0:
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
 
@@ -1155,12 +1224,17 @@ def create_review_server(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if path == "/" or path == "/index.html":
+                if not self._authorize(required_role=None):
+                    return
                 raw = INDEX_HTML.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                self._send_security_headers(is_api=False)
                 self.end_headers()
                 self.wfile.write(raw)
+                return
+            if not self._authorize(required_role=None):
                 return
             if not self._acquire_capacity():
                 self._send_json(
@@ -1187,10 +1261,22 @@ def create_review_server(
                 backend._capacity_sem.release()
 
         def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            parts = [p for p in path.split("/") if p]
+            required_role: str | None = None
+            if path == "/api/tickets":
+                required_role = ROLE_SUBMITTER
+            elif len(parts) == 4 and parts[0] == "api" and parts[1] == "tickets" and parts[3] in ("review", "reconcile"):
+                required_role = ROLE_REVIEWER
+
+            if not self._authorize(required_role=required_role):
+                return
+
             if not self._acquire_capacity():
                 # Drain small request body so HTTP/1.1 clients read 503 cleanly instead of TCP RST
                 length = int(self.headers.get("Content-Length") or "0")
-                if 0 < length <= 65536:
+                if 0 < length <= max_body_bytes:
                     self.rfile.read(length)
                 self._send_json(
                     {"error": "Server at capacity; retry later.", "retryable": True},
@@ -1198,8 +1284,6 @@ def create_review_server(
                     extra_headers={"Retry-After": "1"},
                 )
                 return
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path
             backend._timing_local.current = _RequestTiming()
             try:
                 body = self._read_json()
@@ -1211,7 +1295,6 @@ def create_review_server(
                     )
                     self._send_json(rec, HTTPStatus.CREATED if created_new else HTTPStatus.OK)
                     return
-                parts = [p for p in path.split("/") if p]
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "tickets":
                     tid, action = parts[2], parts[3]
                     if action == "review":
@@ -1227,6 +1310,9 @@ def create_review_server(
                         self._send_json(rec)
                         return
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+            except PayloadTooLargeError as exc:
+                self._drain_request_body()
+                self._send_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             except ReviewConflictError as exc:
                 self._send_json(
                     {"error": str(exc), "saved_receipt": exc.saved_receipt},
