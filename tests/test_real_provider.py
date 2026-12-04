@@ -21,7 +21,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from llm_optimizer.real_provider import ProviderConfig
+from llm_optimizer.accounting import PriceBook
+from llm_optimizer.pilot import build_ticket_prompt_builder
+from llm_optimizer.real_provider import ProviderConfig, estimate_max_call_cost_usd
 from llm_optimizer.review_app import TicketReviewBackend, create_review_server
 
 
@@ -35,11 +37,13 @@ class _FakeOpenAIServer:
         delay_s: float = 0.0,
         prompt_tokens: int = 300,
         completion_tokens: int = 64,
+        raw_usage_override: dict[str, Any] | None = None,
     ) -> None:
         self.fail_first_n = fail_first_n
         self.delay_s = delay_s
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
+        self.raw_usage_override = raw_usage_override
         self._lock = threading.Lock()
         self.request_count = 0
         self._seq = 0
@@ -88,11 +92,15 @@ class _FakeOpenAIServer:
                             "finish_reason": "stop",
                         }
                     ],
-                    "usage": {
-                        "prompt_tokens": parent.prompt_tokens,
-                        "completion_tokens": parent.completion_tokens,
-                        "total_tokens": parent.prompt_tokens + parent.completion_tokens,
-                    },
+                    "usage": (
+                        parent.raw_usage_override
+                        if parent.raw_usage_override is not None
+                        else {
+                            "prompt_tokens": parent.prompt_tokens,
+                            "completion_tokens": parent.completion_tokens,
+                            "total_tokens": parent.prompt_tokens + parent.completion_tokens,
+                        }
+                    ),
                 }
                 raw = json.dumps(payload).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -450,6 +458,53 @@ class RealProviderTests(unittest.TestCase):
             for p in Path(tmp).rglob("*"):
                 if p.is_file():
                     self.assertNotIn(needle, p.read_bytes(), f"API key leaked into {p}")
+
+    def test_refuses_to_start_when_model_not_in_price_book(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            ProviderConfig.from_env(
+                {
+                    "LLM_OPT_PROVIDER": "openai",
+                    "LLM_OPT_MODEL": "gpt-99-unpriced",
+                    "LLM_OPT_DAILY_SPEND_CAP_USD": "1.0",
+                    "OPENAI_API_KEY": self.CANARY_KEY,
+                }
+            )
+        msg = str(ctx.exception)
+        self.assertIn("gpt-99-unpriced", msg)
+        self.assertNotIn(self.CANARY_KEY, msg)
+
+    def test_unpriced_usage_records_estimated_max_cost_not_zero(self) -> None:
+        msg = "Charged twice on invoice #7777"
+        with _FakeOpenAIServer(raw_usage_override={"unrecognized_metric": 42}) as fake, tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(fake.base_url, cap_usd=1.0)
+            app = TicketReviewBackend(tmp, provider_config=cfg)
+            try:
+                rec, created_new = app.submit_ticket(msg, submission_id="unpriced_usage_1")
+                self.assertTrue(created_new)
+                tid = rec["ticket_id"]
+                built = build_ticket_prompt_builder().build(
+                    "ticket_v1_dynamic_prefix",
+                    {"ticket_id": tid, "tenant_scope": "local_pilot", "text": msg},
+                )
+                expected_est = estimate_max_call_cost_usd(
+                    price_book=PriceBook.default(),
+                    provider="openai",
+                    model="gpt-4o",
+                    estimated_input_tokens=built.estimated_input_tokens,
+                    max_output_tokens=64,
+                )
+            finally:
+                app.close()
+
+            conn = sqlite3.connect(str(Path(tmp) / "support_app.db"))
+            try:
+                rows = conn.execute("SELECT cost_usd FROM provider_spend").fetchall()
+                self.assertEqual(len(rows), 1)
+                recorded_cost = float(rows[0][0])
+                self.assertGreater(recorded_cost, 0.0)
+                self.assertAlmostEqual(recorded_cost, expected_est, places=9)
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

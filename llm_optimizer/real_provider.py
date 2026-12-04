@@ -40,6 +40,14 @@ class ProviderConfig:
     base_url: str | None = None
     daily_spend_cap_usd: float | None = None
 
+    def __post_init__(self) -> None:
+        if self.provider != "mock":
+            if PriceBook.default().get("v1", self.provider, self.model) is None:
+                raise ValueError(
+                    f"Model '{self.model}' for provider '{self.provider}' has no entry in the default v1 price book; "
+                    "refusing to start because the daily spend cap cannot be enforced."
+                )
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ProviderConfig:
         source = os.environ if env is None else env
@@ -96,12 +104,12 @@ def compute_real_cost_usd(
     model: str,
     raw_usage: dict[str, Any],
     price_version: str = "v1",
-) -> float:
-    """Compute non-overlapping USD cost using the shared accounting PriceBook."""
+) -> float | None:
+    """Compute non-overlapping USD cost using the shared accounting PriceBook, or None if unpriceable."""
     norm = normalize_provider_usage(provider, raw_usage, partial=False)
     pricing = price_book.get(price_version, provider, model)
     cost_usd, _ = compute_usage_cost(norm, pricing)
-    return float(cost_usd) if cost_usd is not None else 0.0
+    return float(cost_usd) if cost_usd is not None else None
 
 
 def estimate_max_call_cost_usd(
@@ -116,7 +124,9 @@ def estimate_max_call_cost_usd(
     """Conservative upper-bound cost estimate for one in-flight call reservation."""
     pricing = price_book.get(price_version, provider, model)
     if pricing is None:
-        return 0.0
+        raise ValueError(
+            f"Model '{model}' for provider '{provider}' has no entry in the '{price_version}' price book."
+        )
     in_cost = (max(1, estimated_input_tokens) / 1_000_000.0) * pricing.input_ordinary_per_1m
     out_cost = (max(1, max_output_tokens) / 1_000_000.0) * pricing.output_per_1m
     return round(in_cost + out_cost + pricing.serving_overhead_per_request_usd, 10)
@@ -235,6 +245,7 @@ class LedgerRecordingProviderAdapter(ProviderAdapter):
                 raw_usage=response.raw_usage,
                 price_version=self._price_version,
             )
+            recorded_cost = real_cost if real_cost is not None else est_cost
             self._record_bill_fn(
                 provider_request_id=response.provider_request_id,
                 provider=self.name,
@@ -243,7 +254,7 @@ class LedgerRecordingProviderAdapter(ProviderAdapter):
                 predicted_queue=predicted_q,
                 simulated_duration_ms=response.simulated_total_ms,
                 spend_day=day,
-                spend_cost_usd=real_cost,
+                spend_cost_usd=recorded_cost,
             )
             # Withhold inline usage so billing stays 'pending' until reconciliation
             return replace(response, raw_usage=None)
